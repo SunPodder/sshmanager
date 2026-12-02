@@ -1,0 +1,17 @@
+# Go build and test artifacts
+/sshmanager
+/bin/
+/build/
+/dist/
+*.test
+*.out
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+
+# Editor and operating-system files
+.idea/
+.vscode/
+.DS_Store

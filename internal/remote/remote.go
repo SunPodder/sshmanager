@@ -1,7 +1,6 @@
 package remote
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
@@ -126,389 +126,242 @@ func (c *Client) run(ctx context.Context, command string, input io.Reader) (Resu
 	return result, err
 }
 
-// Upload recursively copies a local file/directory using the legacy SCP protocol.
+// Upload recursively copies a local file or directory to the remote host over SFTP.
 // changedOnly skips regular files whose remote size and modification time match.
 func (c *Client) Upload(ctx context.Context, localPath, remotePath string, changedOnly bool) error {
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return err
 	}
+	client, cleanup, err := c.newSFTP(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
 	remotePath = path.Clean(remotePath)
 	if info.IsDir() {
-		return c.uploadDir(ctx, localPath, remotePath, changedOnly)
+		err = uploadDirSFTP(ctx, client, localPath, remotePath, info, changedOnly)
+	} else {
+		err = uploadFileSFTP(ctx, client, localPath, remotePath, info, changedOnly)
 	}
-	return c.uploadFile(ctx, localPath, remotePath, changedOnly)
-}
-
-// Download recursively copies a remote file/directory using the legacy SCP protocol.
-func (c *Client) Download(ctx context.Context, remotePath, localPath string, changedOnly bool) error {
-	return c.scpDownload(ctx, remotePath, localPath, changedOnly)
-}
-
-func (c *Client) uploadDir(ctx context.Context, local, remote string, changed bool) error {
-	return c.scpUpload(ctx, remote, func(w *bufio.Writer, r *bufio.Reader) error {
-		if err := readAck(r); err != nil {
-			return err
-		}
-		var sendDir func(string, string, string) error
-		sendDir = func(dir, dest, name string) error {
-			info, err := os.Stat(dir)
-			if err != nil {
-				return err
-			}
-			mtime := info.ModTime().Unix()
-			if err := writeAll(w, []byte(fmt.Sprintf("T%d 0 %d 0\n", mtime, mtime))); err != nil {
-				return err
-			}
-			if err := readAck(r); err != nil {
-				return err
-			}
-			if err := writeAll(w, []byte("D0755 0 "+name+"\n")); err != nil {
-				return err
-			}
-			if err := readAck(r); err != nil {
-				return err
-			}
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				return err
-			}
-			for _, entry := range entries {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				lp := filepath.Join(dir, entry.Name())
-				if entry.IsDir() {
-					if err := sendDir(lp, path.Join(dest, entry.Name()), entry.Name()); err != nil {
-						return err
-					}
-				} else {
-					if changed {
-						matches, err := c.remoteMatches(ctx, path.Join(dest, entry.Name()), lp)
-						if err != nil {
-							return err
-						}
-						if matches {
-							continue
-						}
-					}
-					if err := sendFileProtocol(w, r, lp, entry.Name()); err != nil {
-						return err
-					}
-				}
-			}
-			if err := writeAll(w, []byte("E\n")); err != nil {
-				return err
-			}
-			return readAck(r)
-		}
-		return sendDir(local, remote, filepath.Base(local))
-	})
-}
-
-func (c *Client) uploadFile(ctx context.Context, local, remote string, changed bool) error {
-	if changed {
-		matches, err := c.remoteMatches(ctx, remote, local)
-		if err != nil {
-			return err
-		}
-		if matches {
-			return nil
-		}
-	}
-	return c.scpUpload(ctx, remote, func(w *bufio.Writer, r *bufio.Reader) error {
-		if err := readAck(r); err != nil {
-			return err
-		}
-		return sendFileProtocol(w, r, local, filepath.Base(local))
-	})
-}
-
-func (c *Client) remoteMatches(ctx context.Context, remote, local string) (bool, error) {
-	info, err := os.Stat(local)
-	if err != nil {
-		return false, err
-	}
-	result, err := c.Run(ctx, "stat -c '%s %Y' -- "+shellQuote(remote)+" 2>/dev/null")
-	if err != nil || result.ExitCode != 0 {
-		return false, nil
-	}
-	fields := strings.Fields(result.Stdout)
-	if len(fields) != 2 {
-		return false, nil
-	}
-	size, e1 := strconv.ParseInt(fields[0], 10, 64)
-	mtime, e2 := strconv.ParseInt(fields[1], 10, 64)
-	return e1 == nil && e2 == nil && size == info.Size() && mtime == info.ModTime().Unix(), nil
-}
-
-func sendFileProtocol(w *bufio.Writer, r *bufio.Reader, local, name string) error {
-	f, err := os.Open(local)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	mtime := info.ModTime().Unix()
-	if err := writeAll(w, []byte(fmt.Sprintf("T%d 0 %d 0\n", mtime, mtime))); err != nil {
-		return err
-	}
-	if err := readAck(r); err != nil {
-		return err
-	}
-	if err := writeAll(w, []byte(fmt.Sprintf("C0644 %d %s\n", info.Size(), name))); err != nil {
-		return err
-	}
-	if err := readAck(r); err != nil {
-		return err
-	}
-	if _, err := io.CopyN(w, f, info.Size()); err != nil {
-		return err
-	}
-	if err := writeAll(w, []byte{0}); err != nil {
-		return err
-	}
-	return readAck(r)
-}
-
-func (c *Client) scpUpload(ctx context.Context, remote string, transfer func(*bufio.Writer, *bufio.Reader) error) error {
-	return c.scpSession(ctx, "scp -p -t -- "+shellQuote(remote), transfer)
-}
-
-func (c *Client) scpDownload(ctx context.Context, remote, local string, changedOnly bool) error {
-	return c.scpSession(ctx, "scp -p -f -- "+shellQuote(remote), func(w *bufio.Writer, r *bufio.Reader) error {
-		if err := writeAll(w, []byte{0}); err != nil {
-			return err
-		}
-		return receiveEntries(w, r, local, changedOnly, nil, false)
-	})
-}
-
-func (c *Client) scpSession(ctx context.Context, command string, transfer func(*bufio.Writer, *bufio.Reader) error) error {
-	s, err := c.conn.NewSession()
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	in, err := s.StdinPipe()
-	if err != nil {
-		return err
-	}
-	out, err := s.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	var stderr bytes.Buffer
-	s.Stderr = &stderr
-	if err := s.Start(command); err != nil {
-		return err
-	}
-	r, w := bufio.NewReader(out), bufio.NewWriter(in)
-	result := make(chan error, 1)
-	go func() { result <- transfer(w, r) }()
-	select {
-	case err := <-result:
-		if err != nil {
-			_ = s.Close()
-			return err
-		}
-	case <-ctx.Done():
-		_ = s.Close()
-		<-result
+	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := s.Wait(); err != nil {
-		return fmt.Errorf("scp: %w: %s", err, strings.TrimSpace(stderr.String()))
-	}
-	return nil
+	return err
 }
 
-func receiveEntries(w *bufio.Writer, r *bufio.Reader, local string, changedOnly bool, pending *time.Time, container bool) error {
-	if pending == nil {
-		pending = new(time.Time)
+// Download recursively copies a remote file or directory from the remote host over SFTP.
+// changedOnly skips regular files whose local size and modification time match.
+func (c *Client) Download(ctx context.Context, remotePath, localPath string, changedOnly bool) error {
+	client, cleanup, err := c.newSFTP(ctx)
+	if err != nil {
+		return err
 	}
-	for {
-		line, err := r.ReadString('\n')
+	defer cleanup()
+
+	remotePath = path.Clean(remotePath)
+	info, err := client.Stat(remotePath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	if info.IsDir() {
+		err = downloadDirSFTP(ctx, client, remotePath, localPath, info, changedOnly)
+	} else {
+		err = downloadFileSFTP(ctx, client, remotePath, localPath, info, changedOnly)
+	}
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c *Client) newSFTP(ctx context.Context) (*sftp.Client, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	client, err := sftp.NewClient(c.conn)
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = client.Close()
+	})
+	cleanup := func() {
+		stop()
+		_ = client.Close()
+	}
+	return client, cleanup, nil
+}
+
+func fileMatches(a, b os.FileInfo) bool {
+	return !a.IsDir() && !b.IsDir() && a.Size() == b.Size() && a.ModTime().Unix() == b.ModTime().Unix()
+}
+
+func uploadDirSFTP(ctx context.Context, client *sftp.Client, localDir, remoteDir string, dirInfo os.FileInfo, changedOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if info, err := client.Stat(remoteDir); err == nil && !info.IsDir() {
+		return fmt.Errorf("cannot upload a directory to a non-directory path: %s", remoteDir)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := client.MkdirAll(remoteDir); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(localDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lp := filepath.Join(localDir, entry.Name())
+		rp := path.Join(remoteDir, entry.Name())
+		info, err := os.Stat(lp)
 		if err != nil {
 			return err
 		}
-		if len(line) == 0 {
-			return io.ErrUnexpectedEOF
-		}
-		if line[0] == 1 || line[0] == 2 {
-			return fmt.Errorf("remote scp error: %s", strings.TrimSpace(line[1:]))
-		}
-		switch line[0] {
-		case 0:
+		if info.IsDir() {
+			if err := uploadDirSFTP(ctx, client, lp, rp, info, changedOnly); err != nil {
+				return err
+			}
 			continue
-		case 'T':
-			fields := strings.Fields(strings.TrimSuffix(line[1:], "\n"))
-			if len(fields) != 4 {
-				return fmt.Errorf("invalid SCP timestamp record")
-			}
-			mtime, err := parseSCPTime(fields[0])
-			if err != nil {
-				return err
-			}
-			*pending = mtime
-			if err := writeAll(w, []byte{0}); err != nil {
-				return err
-			}
-		case 'E':
-			if err := writeAll(w, []byte{0}); err != nil {
-				return err
-			}
+		}
+		if err := uploadRegularFileSFTP(client, lp, rp, info, changedOnly); err != nil {
+			return err
+		}
+	}
+	return client.Chtimes(remoteDir, dirInfo.ModTime(), dirInfo.ModTime())
+}
+
+func uploadFileSFTP(ctx context.Context, client *sftp.Client, localPath, remotePath string, localInfo os.FileInfo, changedOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := remotePath
+	if info, err := client.Stat(remotePath); err == nil && info.IsDir() {
+		target = path.Join(remotePath, filepath.Base(localPath))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if dir := path.Dir(target); dir != "." && dir != "/" {
+		if err := client.MkdirAll(dir); err != nil {
+			return err
+		}
+	}
+	return uploadRegularFileSFTP(client, localPath, target, localInfo, changedOnly)
+}
+
+func uploadRegularFileSFTP(client *sftp.Client, localPath, remotePath string, localInfo os.FileInfo, changedOnly bool) error {
+	if changedOnly {
+		if remoteInfo, err := client.Stat(remotePath); err == nil && fileMatches(localInfo, remoteInfo) {
 			return nil
-		case 'D':
-			fields := strings.SplitN(strings.TrimSuffix(line[1:], "\n"), " ", 3)
-			if len(fields) != 3 {
-				return fmt.Errorf("invalid SCP directory record")
-			}
-			mtime := *pending
-			*pending = time.Time{}
-			if err := writeAll(w, []byte{0}); err != nil {
-				return err
-			}
-			dir := local
-			if container {
-				dir = filepath.Join(local, filepath.Base(fields[2]))
-			} else if info, err := os.Stat(local); err == nil {
-				if !info.IsDir() {
-					return fmt.Errorf("cannot download a directory to a non-directory path: %s", local)
-				}
-				dir = filepath.Join(local, filepath.Base(fields[2]))
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return err
-			}
-			if err := receiveEntries(w, r, dir, changedOnly, new(time.Time), true); err != nil {
-				return err
-			}
-			if !mtime.IsZero() {
-				if err := os.Chtimes(dir, mtime, mtime); err != nil {
-					return err
-				}
-			}
-		case 'C':
-			fields := strings.SplitN(strings.TrimSuffix(line[1:], "\n"), " ", 3)
-			if len(fields) != 3 {
-				return fmt.Errorf("invalid SCP file record")
-			}
-			size, err := strconv.ParseInt(fields[1], 10, 64)
-			if err != nil || size < 0 {
-				return fmt.Errorf("invalid SCP file size")
-			}
-			mtime := *pending
-			*pending = time.Time{}
-			file := local
-			if container {
-				file = filepath.Join(local, filepath.Base(fields[2]))
-			} else if info, err := os.Stat(local); err == nil {
-				if info.IsDir() {
-					file = filepath.Join(local, filepath.Base(fields[2]))
-				}
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
-				return err
-			}
-			skip := false
-			if changedOnly && !mtime.IsZero() {
-				if info, err := os.Stat(file); err == nil {
-					skip = info.Size() == size && info.ModTime().Unix() == mtime.Unix()
-				}
-			}
-			var f *os.File
-			if !skip {
-				f, err = os.Create(file)
-				if err != nil {
-					return err
-				}
-			}
-			if err := writeAll(w, []byte{0}); err != nil {
-				if f != nil {
-					f.Close()
-				}
-				return err
-			}
-			destination := io.Writer(io.Discard)
-			if f != nil {
-				destination = f
-			}
-			_, copyErr := io.CopyN(destination, r, size)
-			var closeErr error
-			if f != nil {
-				closeErr = f.Close()
-			}
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			ack, err := r.ReadByte()
-			if err != nil {
-				return err
-			}
-			if ack != 0 {
-				return fmt.Errorf("SCP file transfer rejected")
-			}
-			if f != nil && !mtime.IsZero() {
-				if err := os.Chtimes(file, mtime, mtime); err != nil {
-					return err
-				}
-			}
-			if err := writeAll(w, []byte{0}); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("unexpected SCP record %q", line[0])
 		}
 	}
-}
-
-func parseSCPTime(value string) (time.Time, error) {
-	parts := strings.SplitN(value, ".", 2)
-	seconds, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("invalid SCP timestamp")
-	}
-	var nanos int64
-	if len(parts) == 2 {
-		fraction := parts[1]
-		if len(fraction) > 9 {
-			fraction = fraction[:9]
-		}
-		fraction += strings.Repeat("0", 9-len(fraction))
-		nanos, err = strconv.ParseInt(fraction, 10, 64)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("invalid SCP timestamp")
-		}
-	}
-	return time.Unix(seconds, nanos), nil
-}
-
-func readAck(r *bufio.Reader) error {
-	b, err := r.ReadByte()
+	src, err := os.Open(localPath)
 	if err != nil {
 		return err
 	}
-	if b == 0 {
-		return nil
-	}
-	line, _ := r.ReadString('\n')
-	return fmt.Errorf("SCP rejected transfer: %s", strings.TrimSpace(line))
-}
-func writeAll(w *bufio.Writer, p []byte) error {
-	if _, err := w.Write(p); err != nil {
+	defer src.Close()
+
+	dst, err := client.Create(remotePath)
+	if err != nil {
 		return err
 	}
-	return w.Flush()
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := client.Chmod(remotePath, localInfo.Mode().Perm()); err != nil {
+		return err
+	}
+	return client.Chtimes(remotePath, localInfo.ModTime(), localInfo.ModTime())
 }
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+func downloadDirSFTP(ctx context.Context, client *sftp.Client, remoteDir, localDir string, dirInfo os.FileInfo, changedOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if info, err := os.Stat(localDir); err == nil && !info.IsDir() {
+		return fmt.Errorf("cannot download a directory to a non-directory path: %s", localDir)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		return err
+	}
+	entries, err := client.ReadDir(remoteDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rp := path.Join(remoteDir, entry.Name())
+		lp := filepath.Join(localDir, entry.Name())
+		if entry.IsDir() {
+			if err := downloadDirSFTP(ctx, client, rp, lp, entry, changedOnly); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := downloadRegularFileSFTP(client, rp, lp, entry, changedOnly); err != nil {
+			return err
+		}
+	}
+	return os.Chtimes(localDir, dirInfo.ModTime(), dirInfo.ModTime())
+}
+
+func downloadFileSFTP(ctx context.Context, client *sftp.Client, remotePath, localPath string, remoteInfo os.FileInfo, changedOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := localPath
+	if info, err := os.Stat(localPath); err == nil && info.IsDir() {
+		target = filepath.Join(localPath, path.Base(remotePath))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		return err
+	}
+	return downloadRegularFileSFTP(client, remotePath, target, remoteInfo, changedOnly)
+}
+
+func downloadRegularFileSFTP(client *sftp.Client, remotePath, localPath string, remoteInfo os.FileInfo, changedOnly bool) error {
+	if changedOnly {
+		if localInfo, err := os.Stat(localPath); err == nil && fileMatches(localInfo, remoteInfo) {
+			return nil
+		}
+	}
+	src, err := client.Open(remotePath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(localPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, remoteInfo.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Chtimes(localPath, remoteInfo.ModTime(), remoteInfo.ModTime())
+}

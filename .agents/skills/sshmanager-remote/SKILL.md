@@ -67,7 +67,7 @@ Commands run sequentially on the remote host. A non-zero command exit code is av
 
 A sync direction is `upload` (local `from` to remote `to`) or `download` (remote `from` to local `to`). Paths are interpreted from the CLI's local working directory and remote login shell/filesystem context. Directory sync is recursive.
 
-`when_changed: true` skips files whose size and modification time match. A changed file is copied in full; there is no resume or partial-file mode. Transfers use the legacy SCP protocol over SSH, not SFTP or rsync. The remote account needs shell command access and an `scp` executable; no separate daemon is used.
+`when_changed: true` skips files whose size and modification time match. A changed file is copied in full; there is no resume or partial-file mode. Transfers use SFTP over the SSH connection (the remote SSH server must have the SFTP subsystem enabled; no `scp` binary or separate daemon is required).
 
 Example: download remote logs after a successful check:
 

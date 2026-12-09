@@ -1,103 +1,190 @@
 package remote
 
 import (
-	"bufio"
-	"bytes"
+	"context"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
 )
 
-func TestSendFileProtocolCopiesWholeFileAndTimestamp(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "artifact.bin")
-	contents := []byte("complete artifact contents")
-	if err := os.WriteFile(path, contents, 0600); err != nil {
+type pipeReadWriteCloser struct {
+	io.Reader
+	io.WriteCloser
+}
+
+func (p pipeReadWriteCloser) Close() error {
+	return p.WriteCloser.Close()
+}
+
+func newTestSFTPClient(t *testing.T) *sftp.Client {
+	t.Helper()
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+
+	server, err := sftp.NewServer(pipeReadWriteCloser{Reader: serverR, WriteCloser: serverW})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = server.Serve()
+	}()
+	client, err := sftp.NewClientPipe(clientR, clientW)
+	if err != nil {
+		_ = clientR.Close()
+		_ = clientW.Close()
+		_ = serverR.Close()
+		_ = serverW.Close()
+		_ = server.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientW.Close()
+		_ = serverR.Close()
+		_ = serverW.Close()
+		_ = clientR.Close()
+		_ = server.Close()
+		_ = client.Close()
+	})
+	return client
+}
+
+func TestSFTPSingleFileUploadAndDownloadWithWhenChanged(t *testing.T) {
+	client := newTestSFTPClient(t)
+	ctx := context.Background()
+
+	localSrc := filepath.Join(t.TempDir(), "deploy.yaml")
+	if err := os.WriteFile(localSrc, []byte("version: 1\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	mtime := time.Unix(1_700_000_000, 0)
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
+	if err := os.Chtimes(localSrc, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
-	var wire bytes.Buffer
-	acks := bufio.NewReader(strings.NewReader("\x00\x00\x00\x00"))
-	if err := sendFileProtocol(bufio.NewWriter(&wire), acks, path, "artifact.bin"); err != nil {
+
+	remotePath := filepath.Join(t.TempDir(), "remote", "deploy.yaml")
+	info, err := os.Stat(localSrc)
+	if err != nil {
 		t.Fatal(err)
 	}
-	want := append([]byte("T1700000000 0 1700000000 0\nC0644 26 artifact.bin\n"), contents...)
-	want = append(want, 0)
-	if !bytes.Equal(wire.Bytes(), want) {
-		t.Fatalf("SCP stream = %q, want %q", wire.Bytes(), want)
+	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify remote file content while keeping size+mtime identical to verify changedOnly skips upload.
+	if err := os.WriteFile(remotePath, []byte("sentinel!!\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(remotePath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(remotePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "sentinel!!\n" {
+		t.Fatalf("expected changedOnly upload to skip matching file, got %q", got)
+	}
+
+	// Update local file and verify upload overwrites remote.
+	if err := os.WriteFile(localSrc, []byte("version: 2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	newMtime := time.Unix(1_700_000_010, 0)
+	if err := os.Chtimes(localSrc, newMtime, newMtime); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(localSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(remotePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "version: 2\n" {
+		t.Fatalf("uploaded content = %q, want %q", got, "version: 2\n")
+	}
+
+	// Download single file to a nested non-existent path.
+	localDst := filepath.Join(t.TempDir(), "backups", "deploy.yaml")
+	remoteInfo, err := client.Stat(remotePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := downloadFileSFTP(ctx, client, remotePath, localDst, remoteInfo, true); err != nil {
+		t.Fatal(err)
+	}
+	dl, err := os.ReadFile(localDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(dl) != "version: 2\n" {
+		t.Fatalf("downloaded content = %q, want %q", dl, "version: 2\n")
+	}
+	dlInfo, err := os.Stat(localDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dlInfo.ModTime().Unix() != newMtime.Unix() {
+		t.Fatalf("downloaded mtime = %d, want %d", dlInfo.ModTime().Unix(), newMtime.Unix())
 	}
 }
 
-func TestReceiveEntriesCreatesDirectoryAtDestination(t *testing.T) {
-	mtime := time.Unix(1_700_000_000, 0)
-	wire := "T1700000000 0 1700000000 0\nD0755 0 dist\nT1700000010 0 1700000010 0\nC0644 4 app\nbin!\x00E\nE\n"
-	destination := filepath.Join(t.TempDir(), "download")
-	var acknowledgements bytes.Buffer
-	if err := receiveEntries(bufio.NewWriter(&acknowledgements), bufio.NewReader(strings.NewReader(wire)), destination, true, nil, false); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(destination, "app"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "bin!" {
-		t.Fatalf("downloaded content = %q", data)
-	}
-	info, err := os.Stat(destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.ModTime().Unix() != mtime.Unix() {
-		t.Fatalf("directory mtime = %d", info.ModTime().Unix())
-	}
-}
+func TestSFTPDirectoryUploadAndDownload(t *testing.T) {
+	client := newTestSFTPClient(t)
+	ctx := context.Background()
 
-func TestReceiveEntriesSkipsMatchingFileAndCopiesChangedFile(t *testing.T) {
-	mtime := time.Unix(1_700_000_000, 0)
-	local := filepath.Join(t.TempDir(), "artifact.bin")
-	if err := os.WriteFile(local, []byte("same"), 0600); err != nil {
+	srcDir := filepath.Join(t.TempDir(), "src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chtimes(local, mtime, mtime); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "one.txt"), []byte("one"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	wire := "T1700000000 0 1700000000 0\nC0644 4 artifact.bin\nsame\x00E\n"
-	var acknowledgements bytes.Buffer
-	if err := receiveEntries(bufio.NewWriter(&acknowledgements), bufio.NewReader(strings.NewReader(wire)), local, true, nil, false); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "two.txt"), []byte("two"), 0644); err != nil {
 		t.Fatal(err)
-	}
-	data, err := os.ReadFile(local)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "same" {
-		t.Fatalf("matching file content changed: %q", data)
-	}
-	if acknowledgements.Len() != 4 {
-		t.Fatalf("acknowledgement count = %d, want 4", acknowledgements.Len())
 	}
 
-	changed := "T1700000010 0 1700000010 0\nC0644 7 artifact.bin\nupdated\x00E\n"
-	acknowledgements.Reset()
-	if err := receiveEntries(bufio.NewWriter(&acknowledgements), bufio.NewReader(strings.NewReader(changed)), local, true, nil, false); err != nil {
-		t.Fatal(err)
-	}
-	data, err = os.ReadFile(local)
+	remoteDir := filepath.Join(t.TempDir(), "remote_dir")
+	dirInfo, err := os.Stat(srcDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != "updated" {
-		t.Fatalf("changed file content = %q", data)
+	if err := uploadDirSFTP(ctx, client, srcDir, remoteDir, dirInfo, true); err != nil {
+		t.Fatal(err)
 	}
-	info, err := os.Stat(local)
+
+	dstDir := filepath.Join(t.TempDir(), "dl_dir")
+	remoteInfo, err := client.Stat(remoteDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.ModTime().Unix() != 1_700_000_010 {
-		t.Fatalf("mtime = %d", info.ModTime().Unix())
+	if err := downloadDirSFTP(ctx, client, remoteDir, dstDir, remoteInfo, true); err != nil {
+		t.Fatal(err)
+	}
+
+	one, err := os.ReadFile(filepath.Join(dstDir, "one.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(one) != "one" {
+		t.Fatalf("one.txt = %q, want %q", one, "one")
+	}
+	two, err := os.ReadFile(filepath.Join(dstDir, "sub", "two.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(two) != "two" {
+		t.Fatalf("sub/two.txt = %q, want %q", two, "two")
 	}
 }

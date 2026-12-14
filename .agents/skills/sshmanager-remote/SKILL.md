@@ -37,15 +37,18 @@ Prefer read-only inspection before changing remote state. Treat each command as 
 
 ## Write and run recipes
 
-Recipes are YAML files with ordered `steps`. Each step must contain exactly one `run`, `if`, or `sync` action. `run` is a plain remote shell command. A branch checks the exit code of the most recent `run`; `sync` does not replace that result. Nested branches use the same structure.
+Recipes are YAML files with ordered `steps`. Each step must contain exactly one `run`, `if`, or `sync` action. A step may also include an optional `name` to label it; recipe progress logs use that name instead of the step index when present. `run` is a plain remote shell command. A branch checks the exit code of the most recent `run`; `sync` does not replace that result. Nested branches use the same structure.
 
 ```yaml
 steps:
-  - run: "make build"
-  - if:
+  - name: Build
+    run: "make build"
+  - name: Deploy after a successful build
+    if:
       exit_code: 0
     then:
-      - sync:
+      - name: Upload artifacts
+        sync:
           direction: upload
           from: ./dist/
           to: /opt/myapp/

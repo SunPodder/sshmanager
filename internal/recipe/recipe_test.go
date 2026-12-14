@@ -36,11 +36,14 @@ func (f *fakeSyncer) Download(_ context.Context, from, to string, changed bool) 
 
 func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
 	workflow, err := Parse([]byte(`steps:
-  - run: "false"
-  - if:
+  - name: Check prerequisites
+    run: "false"
+  - name: Deploy
+    if:
       exit_code: 1
     then:
-      - sync:
+      - name: Upload build
+        sync:
           direction: upload
           from: ./dist
           to: /opt/app
@@ -61,7 +64,7 @@ func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
 	if strings.Join(runner.commands, ",") != "false,echo deployed" {
 		t.Fatalf("commands = %v", runner.commands)
 	}
-	if output.String() != "deployed\n" {
+	if output.String() != "[recipe] Check prerequisites: starting\n[recipe] Deploy: starting\n[recipe] Upload build: starting\n[recipe] steps[1].if[1]: starting\ndeployed\n" {
 		t.Fatalf("output = %q", output.String())
 	}
 	if len(syncer.calls) != 1 || syncer.calls[0] != (syncCall{"upload", "./dist", "/opt/app", true}) {

@@ -37,6 +37,7 @@ type Recipe struct {
 
 // Step contains exactly one action: run, if, or sync.
 type Step struct {
+	Name string     `yaml:"name,omitempty"`
 	Run  *string    `yaml:"run,omitempty"`
 	If   *Condition `yaml:"if,omitempty"`
 	Then []Step     `yaml:"then,omitempty"`
@@ -89,6 +90,9 @@ func (r Recipe) Validate() error {
 func validateSteps(steps []Step, path string) error {
 	for i, step := range steps {
 		stepPath := fmt.Sprintf("%s[%d]", path, i)
+		if strings.TrimSpace(step.Name) != step.Name {
+			return fmt.Errorf("%s: name must not have leading or trailing whitespace", stepPath)
+		}
 		actions := 0
 		if step.Run != nil {
 			actions++
@@ -145,6 +149,15 @@ func (r Recipe) Execute(ctx context.Context, output io.Writer, runner Runner, sy
 func executeSteps(ctx context.Context, output io.Writer, runner Runner, syncer Syncer, steps []Step, last **Result, path string) error {
 	for i, step := range steps {
 		stepPath := fmt.Sprintf("%s[%d]", path, i)
+		stepLabel := stepPath
+		if step.Name != "" {
+			stepLabel = step.Name
+		}
+		if output != nil {
+			if _, err := fmt.Fprintf(output, "[recipe] %s: starting\n", stepLabel); err != nil {
+				return fmt.Errorf("%s: write progress: %w", stepPath, err)
+			}
+		}
 		switch {
 		case step.Run != nil:
 			if runner == nil {

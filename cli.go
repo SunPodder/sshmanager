@@ -214,6 +214,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer client.Close()
+		fmt.Fprintf(stderr, "[transfer] %s: %s -> %s\n", direction, args[3], args[4])
 		if direction == "upload" {
 			return client.Upload(context.Background(), args[3], args[4], changedOnly)
 		}

@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -26,18 +28,40 @@ func Connect(server config.Server) error {
 	if port == 0 {
 		port = 22
 	}
+	stdinFD := int(os.Stdin.Fd())
+	size, err := pty.GetsizeFull(os.Stdin)
+	if err != nil {
+		return err
+	}
 	cmd := exec.Command("ssh", "-tt", "-p", fmt.Sprint(port), "-o", "NumberOfPasswordPrompts=1", server.User+"@"+host)
-	ptmx, err := pty.Start(cmd)
+	ptmx, err := pty.StartWithSize(cmd, size)
 	if err != nil {
 		return err
 	}
 	defer ptmx.Close()
-	fd, err := term.MakeRaw(int(os.Stdin.Fd()))
+	fd, err := term.MakeRaw(stdinFD)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		return err
 	}
-	defer term.Restore(int(os.Stdin.Fd()), fd)
+	defer term.Restore(stdinFD, fd)
+	resizeSignals := make(chan os.Signal, 1)
+	signal.Notify(resizeSignals, os.Signal(syscall.SIGWINCH))
+	defer signal.Stop(resizeSignals)
+	resizeDone := make(chan struct{})
+	defer close(resizeDone)
+	go func() {
+		for {
+			select {
+			case <-resizeDone:
+				return
+			case <-resizeSignals:
+				if size, err := pty.GetsizeFull(os.Stdin); err == nil {
+					_ = pty.Setsize(ptmx, size)
+				}
+			}
+		}
+	}()
 	var once sync.Once
 	passwordSent := false
 	outputDone := make(chan struct{})

@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestHelpCommand(t *testing.T) {
+	var stdout, stderr strings.Builder
+	if err := run([]string{"help"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Usage: sshmanager", "sync <alias-or-ip>", "help [command]"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("help output missing %q: %s", want, stdout.String())
+		}
+	}
+}
+
 func TestExecScriptAcceptsInlineCompoundCommands(t *testing.T) {
 	want := "cd /srv/app && echo ready; uname -a"
 	got, err := execScript([]string{"host", "--", "cd /srv/app && echo ready; uname -a"}, strings.NewReader(""), true)

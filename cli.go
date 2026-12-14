@@ -53,9 +53,27 @@ func execScript(args []string, input io.Reader, inputIsTerminal bool) (string, e
 	return script, nil
 }
 
+const usage = `Usage: sshmanager <command> [arguments]
+
+Commands:
+  list                                      List saved servers
+  add --alias A --ip HOST --user USER       Add a server
+  remove <alias-or-ip>                      Remove a server
+  connect <alias-or-ip>                    Open an interactive SSH session
+  exec <alias-or-ip> [-- <script>]          Run a remote Bash script
+  sync <alias-or-ip> <upload|download> <from> <to> [--all]
+                                            Transfer files recursively over SFTP
+  recipe <alias-or-ip> <recipe.yaml>        Run a YAML recipe
+  help [command]                            Show help
+
+Sync skips matching regular files by size and modification time unless --all is set.
+For upload, from is local and to is remote; for download, from is remote and to is local.
+`
+
 func run(args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		return errors.New("usage: sshmanager <list|add|remove|connect|exec|recipe> [arguments]")
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		_, err := io.WriteString(stdout, usage)
+		return err
 	}
 	path, err := config.Path()
 	if err != nil {
@@ -155,6 +173,34 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return commandExitError(result.ExitCode)
 		}
 		return nil
+	case "sync":
+		if len(args) != 5 && len(args) != 6 {
+			return errors.New("usage: sshmanager sync <alias-or-ip> <upload|download> <from> <to> [--all]")
+		}
+		direction := args[2]
+		if direction != "upload" && direction != "download" {
+			return errors.New("sync direction must be upload or download")
+		}
+		changedOnly := true
+		if len(args) == 6 {
+			if args[5] != "--all" {
+				return fmt.Errorf("unknown sync option %q", args[5])
+			}
+			changedOnly = false
+		}
+		server, err := config.Find(servers, args[1])
+		if err != nil {
+			return err
+		}
+		client, err := remote.Dial(remote.Config{Host: config.Endpoint(*server), User: server.User, Password: server.Password, Port: server.Port})
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		if direction == "upload" {
+			return client.Upload(context.Background(), args[3], args[4], changedOnly)
+		}
+		return client.Download(context.Background(), args[3], args[4], changedOnly)
 	case "recipe":
 		if len(args) != 3 {
 			return errors.New("usage: sshmanager recipe <alias-or-ip> <recipe.yaml>")
@@ -178,6 +224,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		return workflow.Execute(context.Background(), stdout, remoteRunner{client}, client)
 	default:
-		return fmt.Errorf("unknown command %q (usage: sshmanager <list|add|remove|connect|exec|recipe>)", args[0])
+		return fmt.Errorf("unknown command %q (run 'sshmanager help' for usage)", args[0])
 	}
 }

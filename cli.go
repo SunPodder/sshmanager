@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -57,6 +58,7 @@ const usage = `Usage: sshmanager <command> [arguments]
 
 Commands:
   list                                      List saved servers
+  dump [alias-or-ip]                        Dump server data as JSON (includes passwords)
   add --alias A --ip HOST --user USER       Add a server
   remove <alias-or-ip>                      Remove a server
   connect <alias-or-ip>                    Open an interactive SSH session
@@ -89,6 +91,21 @@ func run(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, "%-20s %-24s %s\n", server.Alias, server.User, config.Endpoint(server))
 		}
 		return nil
+	case "dump":
+		if len(args) > 2 {
+			return errors.New("usage: sshmanager dump [alias-or-ip]")
+		}
+		data := any(servers)
+		if len(args) == 2 {
+			server, err := config.Find(servers, args[1])
+			if err != nil {
+				return err
+			}
+			data = server
+		}
+		encoder := json.NewEncoder(stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(data)
 	case "add":
 		fs := flag.NewFlagSet("add", flag.ContinueOnError)
 		fs.SetOutput(stderr)

@@ -17,6 +17,13 @@ func TestHelpCommand(t *testing.T) {
 	}
 }
 
+func TestDumpCommandRequiresNoMoreThanOneSelector(t *testing.T) {
+	var stdout, stderr strings.Builder
+	if err := run([]string{"dump", "one", "two"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "usage: sshmanager dump") {
+		t.Fatalf("dump error = %v, want usage error", err)
+	}
+}
+
 func TestExecScriptAcceptsInlineCompoundCommands(t *testing.T) {
 	want := "cd /srv/app && echo ready; uname -a"
 	got, err := execScript([]string{"host", "--", "cd /srv/app && echo ready; uname -a"}, strings.NewReader(""), true)

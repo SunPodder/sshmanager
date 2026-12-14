@@ -188,3 +188,76 @@ func TestSFTPDirectoryUploadAndDownload(t *testing.T) {
 		t.Fatalf("sub/two.txt = %q, want %q", two, "two")
 	}
 }
+
+func TestSFTPDirectoryTransfersExcludeMatchingPathsAndPruneDirectories(t *testing.T) {
+	client := newTestSFTPClient(t)
+	ctx := context.Background()
+
+	srcDir := filepath.Join(t.TempDir(), "src")
+	files := map[string]string{
+		"keep.txt":          "keep",
+		"drop.secret":       "secret",
+		"cache/nested/data": "cached",
+		"docs/drop.secret":  "nested secret",
+		"docs/readme.txt":   "readme",
+	}
+	for relativePath, content := range files {
+		filePath := filepath.Join(srcDir, filepath.FromSlash(relativePath))
+		if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	matcher, err := newExclusionMatcher([]string{"*.secret", "cache"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteDir := filepath.Join(t.TempDir(), "uploaded")
+	dirInfo, err := os.Stat(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := uploadDirWithExclusions(ctx, client, srcDir, remoteDir, dirInfo, false, matcher, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []string{"drop.secret", "cache", "cache/nested/data"} {
+		if _, err := os.Stat(filepath.Join(remoteDir, filepath.FromSlash(excluded))); !os.IsNotExist(err) {
+			t.Errorf("excluded upload path %q exists or returned unexpected error: %v", excluded, err)
+		}
+	}
+	for _, included := range []string{"keep.txt", "docs/drop.secret", "docs/readme.txt"} {
+		if _, err := os.Stat(filepath.Join(remoteDir, filepath.FromSlash(included))); err != nil {
+			t.Errorf("included upload path %q missing: %v", included, err)
+		}
+	}
+
+	downloadDir := filepath.Join(t.TempDir(), "downloaded")
+	remoteInfo, err := client.Stat(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downloadMatcher, err := newExclusionMatcher([]string{"docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := downloadDirWithExclusions(ctx, client, remoteDir, downloadDir, remoteInfo, false, downloadMatcher, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []string{"docs", "docs/readme.txt"} {
+		if _, err := os.Stat(filepath.Join(downloadDir, filepath.FromSlash(excluded))); !os.IsNotExist(err) {
+			t.Errorf("excluded download path %q exists or returned unexpected error: %v", excluded, err)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(downloadDir, "keep.txt")); err != nil || string(got) != "keep" {
+		t.Errorf("downloaded non-excluded file = %q, %v; want %q", got, err, "keep")
+	}
+}
+
+func TestExclusionMatcherRejectsInvalidPattern(t *testing.T) {
+	if _, err := newExclusionMatcher([]string{"["}); err == nil {
+		t.Fatal("newExclusionMatcher accepted an invalid pattern")
+	}
+}

@@ -3,8 +3,11 @@ package recipe
 import (
 	"context"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
+
+	"sshmanager/internal/remote"
 )
 
 type fakeRunner struct {
@@ -21,16 +24,16 @@ func (f *fakeRunner) Run(_ context.Context, command string) (Result, error) {
 
 type syncCall struct {
 	direction, from, to string
-	changed             bool
+	options             remote.TransferOptions
 }
 type fakeSyncer struct{ calls []syncCall }
 
-func (f *fakeSyncer) Upload(_ context.Context, from, to string, changed bool) error {
-	f.calls = append(f.calls, syncCall{"upload", from, to, changed})
+func (f *fakeSyncer) UploadWithOptions(_ context.Context, from, to string, options remote.TransferOptions) error {
+	f.calls = append(f.calls, syncCall{"upload", from, to, options})
 	return nil
 }
-func (f *fakeSyncer) Download(_ context.Context, from, to string, changed bool) error {
-	f.calls = append(f.calls, syncCall{"download", from, to, changed})
+func (f *fakeSyncer) DownloadWithOptions(_ context.Context, from, to string, options remote.TransferOptions) error {
+	f.calls = append(f.calls, syncCall{"download", from, to, options})
 	return nil
 }
 
@@ -48,6 +51,7 @@ func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
           from: ./dist
           to: /opt/app
           when_changed: true
+          exclude: ["*.tmp", "cache"]
       - run: "echo deployed"
     else:
       - run: "echo unexpected"
@@ -67,7 +71,7 @@ func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
 	if output.String() != "[recipe] Check prerequisites: starting\n[recipe] Deploy: starting\n[recipe] Upload build: starting\n[recipe] steps[1].if[1]: starting\ndeployed\n" {
 		t.Fatalf("output = %q", output.String())
 	}
-	if len(syncer.calls) != 1 || syncer.calls[0] != (syncCall{"upload", "./dist", "/opt/app", true}) {
+	if len(syncer.calls) != 1 || !reflect.DeepEqual(syncer.calls[0], syncCall{"upload", "./dist", "/opt/app", remote.TransferOptions{ChangedOnly: true, Exclude: []string{"*.tmp", "cache"}}}) {
 		t.Fatalf("sync calls = %#v", syncer.calls)
 	}
 }
@@ -86,7 +90,7 @@ func TestExecuteDownloadSyncAndRejectBranchBeforeCommand(t *testing.T) {
 	if err := workflow.Execute(context.Background(), io.Discard, nil, syncer); err != nil {
 		t.Fatal(err)
 	}
-	if len(syncer.calls) != 1 || syncer.calls[0] != (syncCall{"download", "/var/log/app.log", "./logs/app.log", false}) {
+	if len(syncer.calls) != 1 || !reflect.DeepEqual(syncer.calls[0], syncCall{"download", "/var/log/app.log", "./logs/app.log", remote.TransferOptions{}}) {
 		t.Fatalf("sync calls = %#v", syncer.calls)
 	}
 	needsResult, err := Parse([]byte("steps:\n  - if:\n      exit_code: 0\n    then:\n      - run: echo never\n"))

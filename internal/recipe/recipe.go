@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"sshmanager/internal/remote"
 )
 
 // Result is the result of one remote command.
@@ -26,8 +28,8 @@ type Runner interface {
 
 // Syncer copies a path between the local and remote hosts.
 type Syncer interface {
-	Upload(context.Context, string, string, bool) error
-	Download(context.Context, string, string, bool) error
+	UploadWithOptions(context.Context, string, string, remote.TransferOptions) error
+	DownloadWithOptions(context.Context, string, string, remote.TransferOptions) error
 }
 
 // Recipe is an ordered collection of steps.
@@ -52,10 +54,11 @@ type Condition struct {
 
 // Sync describes a directional local/remote file copy.
 type Sync struct {
-	Direction   string `yaml:"direction"`
-	From        string `yaml:"from"`
-	To          string `yaml:"to"`
-	WhenChanged bool   `yaml:"when_changed,omitempty"`
+	Direction   string   `yaml:"direction"`
+	From        string   `yaml:"from"`
+	To          string   `yaml:"to"`
+	WhenChanged bool     `yaml:"when_changed,omitempty"`
+	Exclude     []string `yaml:"exclude,omitempty"`
 }
 
 // Parse decodes a YAML recipe and rejects empty or malformed recipes.
@@ -191,11 +194,12 @@ func executeSteps(ctx context.Context, output io.Writer, runner Runner, syncer S
 			if syncer == nil {
 				return fmt.Errorf("%s: no file syncer configured", stepPath)
 			}
+			options := remote.TransferOptions{ChangedOnly: step.Sync.WhenChanged, Exclude: step.Sync.Exclude}
 			var err error
 			if step.Sync.Direction == "upload" {
-				err = syncer.Upload(ctx, step.Sync.From, step.Sync.To, step.Sync.WhenChanged)
+				err = syncer.UploadWithOptions(ctx, step.Sync.From, step.Sync.To, options)
 			} else {
-				err = syncer.Download(ctx, step.Sync.From, step.Sync.To, step.Sync.WhenChanged)
+				err = syncer.DownloadWithOptions(ctx, step.Sync.From, step.Sync.To, options)
 			}
 			if err != nil {
 				return fmt.Errorf("%s: sync: %w", stepPath, err)

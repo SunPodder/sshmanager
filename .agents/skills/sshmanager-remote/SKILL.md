@@ -70,7 +70,13 @@ Commands run sequentially on the remote host. A non-zero command exit code is av
 
 A sync direction is `upload` (local `from` to remote `to`) or `download` (remote `from` to local `to`). Paths are interpreted from the CLI's local working directory and remote login shell/filesystem context. Directory sync is recursive.
 
-`when_changed: true` skips files whose size and modification time match. A changed file is copied in full; there is no resume or partial-file mode. Transfers use SFTP over the SSH connection (the remote SSH server must have the SFTP subsystem enabled; no `scp` binary or separate daemon is required).
+`when_changed: true` skips files whose size and modification time match. A changed file is copied in full; there is no resume or partial-file mode. Use `exclude` with a list of repeatable `filepath.Match` patterns to omit paths relative to the sync root; patterns use `/` separators, and matching directories are pruned. For example, `exclude: ["*.tmp", "cache"]` skips root-level `.tmp` files and the `cache` directory (including its contents). Transfers use SFTP over the SSH connection (the remote SSH server must have the SFTP subsystem enabled; no `scp` binary or separate daemon is required).
+
+The CLI accepts the equivalent repeatable `--exclude <pattern>` option, alongside `--all`:
+
+```sh
+sshmanager sync <alias-or-ip> upload ./dist /opt/myapp --exclude '*.tmp' --exclude cache
+```
 
 Example: download remote logs after a successful check:
 

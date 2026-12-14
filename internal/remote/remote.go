@@ -126,9 +126,27 @@ func (c *Client) run(ctx context.Context, command string, input io.Reader) (Resu
 	return result, err
 }
 
+// TransferOptions controls recursive file transfers.
+type TransferOptions struct {
+	// ChangedOnly skips regular files whose size and modification time match.
+	ChangedOnly bool
+	// Exclude contains filepath.Match patterns matched against paths relative to
+	// the transfer root, using slash separators. Matching directories are pruned.
+	Exclude []string
+}
+
 // Upload recursively copies a local file or directory to the remote host over SFTP.
 // changedOnly skips regular files whose remote size and modification time match.
 func (c *Client) Upload(ctx context.Context, localPath, remotePath string, changedOnly bool) error {
+	return c.UploadWithOptions(ctx, localPath, remotePath, TransferOptions{ChangedOnly: changedOnly})
+}
+
+// UploadWithOptions recursively copies a local file or directory to the remote host over SFTP.
+func (c *Client) UploadWithOptions(ctx context.Context, localPath, remotePath string, options TransferOptions) error {
+	matcher, err := newExclusionMatcher(options.Exclude)
+	if err != nil {
+		return err
+	}
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return err
@@ -141,9 +159,9 @@ func (c *Client) Upload(ctx context.Context, localPath, remotePath string, chang
 
 	remotePath = path.Clean(remotePath)
 	if info.IsDir() {
-		err = uploadDirSFTP(ctx, client, localPath, remotePath, info, changedOnly)
-	} else {
-		err = uploadFileSFTP(ctx, client, localPath, remotePath, info, changedOnly)
+		err = uploadDirWithExclusions(ctx, client, localPath, remotePath, info, options.ChangedOnly, matcher, "")
+	} else if !matcher.matches(filepath.Base(localPath)) {
+		err = uploadFileSFTP(ctx, client, localPath, remotePath, info, options.ChangedOnly)
 	}
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -154,6 +172,15 @@ func (c *Client) Upload(ctx context.Context, localPath, remotePath string, chang
 // Download recursively copies a remote file or directory from the remote host over SFTP.
 // changedOnly skips regular files whose local size and modification time match.
 func (c *Client) Download(ctx context.Context, remotePath, localPath string, changedOnly bool) error {
+	return c.DownloadWithOptions(ctx, remotePath, localPath, TransferOptions{ChangedOnly: changedOnly})
+}
+
+// DownloadWithOptions recursively copies a remote file or directory from the remote host over SFTP.
+func (c *Client) DownloadWithOptions(ctx context.Context, remotePath, localPath string, options TransferOptions) error {
+	matcher, err := newExclusionMatcher(options.Exclude)
+	if err != nil {
+		return err
+	}
 	client, cleanup, err := c.newSFTP(ctx)
 	if err != nil {
 		return err
@@ -169,9 +196,9 @@ func (c *Client) Download(ctx context.Context, remotePath, localPath string, cha
 		return err
 	}
 	if info.IsDir() {
-		err = downloadDirSFTP(ctx, client, remotePath, localPath, info, changedOnly)
-	} else {
-		err = downloadFileSFTP(ctx, client, remotePath, localPath, info, changedOnly)
+		err = downloadDirWithExclusions(ctx, client, remotePath, localPath, info, options.ChangedOnly, matcher, "")
+	} else if !matcher.matches(path.Base(remotePath)) {
+		err = downloadFileSFTP(ctx, client, remotePath, localPath, info, options.ChangedOnly)
 	}
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -201,7 +228,36 @@ func fileMatches(a, b os.FileInfo) bool {
 	return !a.IsDir() && !b.IsDir() && a.Size() == b.Size() && a.ModTime().Unix() == b.ModTime().Unix()
 }
 
+type exclusionMatcher []string
+
+func newExclusionMatcher(patterns []string) (exclusionMatcher, error) {
+	for _, pattern := range patterns {
+		if _, err := filepath.Match(filepath.FromSlash(pattern), ""); err != nil {
+			return nil, fmt.Errorf("invalid exclude pattern %q: %w", pattern, err)
+		}
+	}
+	return exclusionMatcher(patterns), nil
+}
+
+func (m exclusionMatcher) matches(relativePath string) bool {
+	if len(m) == 0 {
+		return false
+	}
+	relativePath = filepath.FromSlash(relativePath)
+	for _, pattern := range m {
+		matched, _ := filepath.Match(filepath.FromSlash(pattern), relativePath)
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
 func uploadDirSFTP(ctx context.Context, client *sftp.Client, localDir, remoteDir string, dirInfo os.FileInfo, changedOnly bool) error {
+	return uploadDirWithExclusions(ctx, client, localDir, remoteDir, dirInfo, changedOnly, nil, "")
+}
+
+func uploadDirWithExclusions(ctx context.Context, client *sftp.Client, localDir, remoteDir string, dirInfo os.FileInfo, changedOnly bool, excludes exclusionMatcher, relativeDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -223,12 +279,19 @@ func uploadDirSFTP(ctx context.Context, client *sftp.Client, localDir, remoteDir
 		}
 		lp := filepath.Join(localDir, entry.Name())
 		rp := path.Join(remoteDir, entry.Name())
+		relativePath := entry.Name()
+		if relativeDir != "" {
+			relativePath = path.Join(relativeDir, entry.Name())
+		}
+		if excludes.matches(relativePath) {
+			continue
+		}
 		info, err := os.Stat(lp)
 		if err != nil {
 			return err
 		}
 		if info.IsDir() {
-			if err := uploadDirSFTP(ctx, client, lp, rp, info, changedOnly); err != nil {
+			if err := uploadDirWithExclusions(ctx, client, lp, rp, info, changedOnly, excludes, relativePath); err != nil {
 				return err
 			}
 			continue
@@ -289,6 +352,10 @@ func uploadRegularFileSFTP(client *sftp.Client, localPath, remotePath string, lo
 }
 
 func downloadDirSFTP(ctx context.Context, client *sftp.Client, remoteDir, localDir string, dirInfo os.FileInfo, changedOnly bool) error {
+	return downloadDirWithExclusions(ctx, client, remoteDir, localDir, dirInfo, changedOnly, nil, "")
+}
+
+func downloadDirWithExclusions(ctx context.Context, client *sftp.Client, remoteDir, localDir string, dirInfo os.FileInfo, changedOnly bool, excludes exclusionMatcher, relativeDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -310,8 +377,15 @@ func downloadDirSFTP(ctx context.Context, client *sftp.Client, remoteDir, localD
 		}
 		rp := path.Join(remoteDir, entry.Name())
 		lp := filepath.Join(localDir, entry.Name())
+		relativePath := entry.Name()
+		if relativeDir != "" {
+			relativePath = path.Join(relativeDir, entry.Name())
+		}
+		if excludes.matches(relativePath) {
+			continue
+		}
 		if entry.IsDir() {
-			if err := downloadDirSFTP(ctx, client, rp, lp, entry, changedOnly); err != nil {
+			if err := downloadDirWithExclusions(ctx, client, rp, lp, entry, changedOnly, excludes, relativePath); err != nil {
 				return err
 			}
 			continue

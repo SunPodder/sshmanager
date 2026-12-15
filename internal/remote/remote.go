@@ -94,6 +94,11 @@ func (c *Client) RunScript(ctx context.Context, script string) (Result, error) {
 	return c.run(ctx, "bash -s", strings.NewReader(script))
 }
 
+// RunWithInput executes a remote command with input streamed to its stdin.
+func (c *Client) RunWithInput(ctx context.Context, command string, input io.Reader) (Result, error) {
+	return c.run(ctx, command, input)
+}
+
 func (c *Client) run(ctx context.Context, command string, input io.Reader) (Result, error) {
 	var result Result
 	session, err := c.conn.NewSession()

@@ -63,6 +63,7 @@ Commands:
   remove <alias-or-ip>                      Remove a server
   connect <alias-or-ip>                    Open an interactive SSH session
   exec <alias-or-ip> [-- <script>]          Run a remote Bash script
+  pipe <alias-or-ip> <remote-command>       Stream stdin bytes to a remote command
   sync <alias-or-ip> <upload|download> <from> <to> [--exclude <pattern> ...]
                                             Stream directories as tar over SSH; single files use SFTP
   recipe <alias-or-ip> <recipe.yaml>        Run a YAML recipe
@@ -154,6 +155,33 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("server not found: %s", args[1])
 		}
 		return config.Save(path, out)
+	case "pipe":
+		if len(args) < 3 || strings.TrimSpace(strings.Join(args[2:], " ")) == "" {
+			return errors.New("usage: sshmanager pipe <alias-or-ip> <remote-command>")
+		}
+		server, err := config.Find(servers, args[1])
+		if err != nil {
+			return err
+		}
+		client, err := remote.Dial(remote.Config{Host: config.Endpoint(*server), User: server.User, Password: server.Password, Port: server.Port})
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		result, err := client.RunWithInput(context.Background(), strings.Join(args[2:], " "), os.Stdin)
+		if err != nil {
+			return err
+		}
+		if _, err := io.WriteString(stdout, result.Stdout); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(stderr, result.Stderr); err != nil {
+			return err
+		}
+		if result.ExitCode != 0 {
+			return commandExitError(result.ExitCode)
+		}
+		return nil
 	case "connect":
 		if len(args) < 2 {
 			return errors.New("connect requires an alias or IP")

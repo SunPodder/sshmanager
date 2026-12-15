@@ -52,7 +52,6 @@ steps:
           direction: upload
           from: ./dist/
           to: /opt/myapp/
-          when_changed: true
       - run: "sudo systemctl restart myapp"
     else:
       - run: "echo build failed"
@@ -68,11 +67,9 @@ Commands run sequentially on the remote host. A non-zero command exit code is av
 
 ### File sync
 
-A sync direction is `upload` (local `from` to remote `to`) or `download` (remote `from` to local `to`). Paths are interpreted from the CLI's local working directory and remote login shell/filesystem context. Directory sync is recursive.
+A sync direction is `upload` (local `from` to remote `to`) or `download` (remote `from` to local `to`). Paths are interpreted from the CLI's local working directory and remote login shell/filesystem context. Directory sync is recursive. Directory uploads stream a tar archive over the existing SSH connection and extract it remotely; directory downloads stream remote tar output over SSH and extract it locally. Both avoid one SFTP round trip per file and require `tar` on the remote host. Single-file uploads and downloads use SFTP. Uploads always send the selected files; there is no changed-only, resume, or partial-file mode. Use `exclude` with a list of `filepath.Match` patterns to omit paths relative to the sync root; patterns use `/` separators, and matching directories are pruned. For example, `exclude: ["*.tmp", "cache"]` skips root-level `.tmp` files and the `cache` directory (including its contents). Archive transfers report bytes streamed; directory uploads and downloads count as complete only after remote tar exits successfully and local extraction succeeds, respectively.
 
-`when_changed: true` skips files whose size and modification time match. A changed file is copied in full; there is no resume or partial-file mode. Use `exclude` with a list of repeatable `filepath.Match` patterns to omit paths relative to the sync root; patterns use `/` separators, and matching directories are pruned. For example, `exclude: ["*.tmp", "cache"]` skips root-level `.tmp` files and the `cache` directory (including its contents). Transfers use SFTP over the SSH connection (the remote SSH server must have the SFTP subsystem enabled; no `scp` binary or separate daemon is required).
-
-The CLI accepts the equivalent repeatable `--exclude <pattern>` option, alongside `--all`:
+The CLI accepts the equivalent repeatable `--exclude <pattern>` option:
 
 ```sh
 sshmanager sync <alias-or-ip> upload ./dist /opt/myapp --exclude '*.tmp' --exclude cache
@@ -90,7 +87,6 @@ steps:
           direction: download
           from: /var/log/myapp/app.log
           to: ./logs/app.log
-          when_changed: true
 ```
 
 Recipes execute arbitrary trusted commands on the host. Review commands and both sides of any sync before running; be especially careful with shell expansions, remote paths, overwrites, service restarts, and deletion commands.

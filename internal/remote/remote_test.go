@@ -1,14 +1,24 @@
 package remote
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
 	"io"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 type pipeReadWriteCloser struct {
@@ -18,6 +28,93 @@ type pipeReadWriteCloser struct {
 
 func (p pipeReadWriteCloser) Close() error {
 	return p.WriteCloser.Close()
+}
+
+func newTestSSHClient(t *testing.T) *Client {
+	t.Helper()
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig := &ssh.ServerConfig{NoClientAuth: true}
+	serverConfig.AddHostKey(signer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		serverConn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer listener.Close()
+		connection, channels, requests, err := ssh.NewServerConn(serverConn, serverConfig)
+		if err != nil {
+			return
+		}
+		defer connection.Close()
+		go ssh.DiscardRequests(requests)
+		for channel := range channels {
+			if channel.ChannelType() != "session" {
+				_ = channel.Reject(ssh.UnknownChannelType, "unsupported")
+				continue
+			}
+			go func(channel ssh.NewChannel) {
+				ch, reqs, err := channel.Accept()
+				if err != nil {
+					return
+				}
+				for request := range reqs {
+					if request.Type != "exec" {
+						_ = request.Reply(false, nil)
+						continue
+					}
+					var payload struct{ Command string }
+					if err := ssh.Unmarshal(request.Payload, &payload); err != nil {
+						_ = request.Reply(false, nil)
+						return
+					}
+					_ = request.Reply(true, nil)
+					cmd := exec.Command("sh", "-c", payload.Command)
+					cmd.Stdin, cmd.Stdout, cmd.Stderr = ch, ch, ch.Stderr()
+					err := cmd.Run()
+					status := uint32(0)
+					if err != nil {
+						status = 1
+						if exitErr, ok := err.(*exec.ExitError); ok {
+							status = uint32(exitErr.ExitCode())
+						}
+					}
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+					_ = ch.Close()
+					return
+				}
+			}(channel)
+		}
+	}()
+	clientConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, channels, requests, err := ssh.NewClientConn(clientConn, "test", &ssh.ClientConfig{
+		User:            "test",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{conn: ssh.NewClient(connection, channels, requests)}
+	t.Cleanup(func() {
+		_ = client.Close()
+		<-serverDone
+	})
+	return client
 }
 
 func newTestSFTPClient(t *testing.T) *sftp.Client {
@@ -32,7 +129,7 @@ func newTestSFTPClient(t *testing.T) *sftp.Client {
 	go func() {
 		_ = server.Serve()
 	}()
-	client, err := sftp.NewClientPipe(clientR, clientW)
+	client, err := sftp.NewClientPipe(clientR, clientW, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		_ = clientR.Close()
 		_ = clientW.Close()
@@ -52,7 +149,147 @@ func newTestSFTPClient(t *testing.T) *sftp.Client {
 	return client
 }
 
-func TestSFTPSingleFileUploadAndDownloadWithWhenChanged(t *testing.T) {
+func TestDirectoryUploadStreamsArchiveAndExcludesPaths(t *testing.T) {
+	client := newTestSSHClient(t)
+	source := filepath.Join(t.TempDir(), "source")
+	if err := os.MkdirAll(filepath.Join(source, "cache", "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(source, "pages"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("page bundle")
+	if err := os.WriteFile(filepath.Join(source, "pages", "index.js"), want, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "cache", "nested", "old.cache"), []byte("excluded"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "remote ' tree")
+	var progress []int64
+	if err := client.UploadWithOptions(context.Background(), source, destination, TransferOptions{
+		Exclude: []string{"cache"},
+		ByteProgress: func(bytes int64) {
+			progress = append(progress, bytes)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(destination, "pages", "index.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("uploaded content = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "cache")); !os.IsNotExist(err) {
+		t.Fatalf("excluded cache path exists or stat error = %v", err)
+	}
+	if len(progress) == 0 || progress[len(progress)-1] <= 0 {
+		t.Fatalf("archive byte progress = %v, want positive final count", progress)
+	}
+}
+
+func TestDirectoryDownloadStreamsArchiveAndExcludesPaths(t *testing.T) {
+	client := newTestSSHClient(t)
+	remoteSource := filepath.Join(t.TempDir(), "remote ' media")
+	if err := os.MkdirAll(filepath.Join(remoteSource, "cache"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(remoteSource, "photos"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("jpeg image payload")
+	if err := os.WriteFile(filepath.Join(remoteSource, "photos", "image.jpeg"), want, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteSource, "cache", "ignored.bin"), []byte("ignored"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "downloaded")
+	var files []string
+	var byteProgress []int64
+	if err := client.DownloadWithOptions(context.Background(), remoteSource, destination, TransferOptions{
+		Exclude:      []string{"cache"},
+		Progress:     func(file string) { files = append(files, file) },
+		ByteProgress: func(bytes int64) { byteProgress = append(byteProgress, bytes) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(destination, "photos", "image.jpeg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("downloaded content = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(destination, "cache")); !os.IsNotExist(err) {
+		t.Fatalf("excluded cache path exists or stat error = %v", err)
+	}
+	if !reflect.DeepEqual(files, []string{"photos/image.jpeg"}) {
+		t.Fatalf("file progress = %v", files)
+	}
+	if len(byteProgress) == 0 || byteProgress[len(byteProgress)-1] <= 0 {
+		t.Fatalf("archive byte progress = %v, want positive final count", byteProgress)
+	}
+}
+
+func TestExtractDirectoryTarRejectsPathTraversal(t *testing.T) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writer.WriteHeader(&tar.Header{Name: "../outside.txt", Mode: 0644, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	err := extractDirectoryTar(context.Background(), tar.NewReader(&archive), filepath.Join(destination, "target"), nil, nil)
+	if err == nil {
+		t.Fatal("expected escaping archive path to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(destination, "outside.txt")); !os.IsNotExist(err) {
+		t.Fatalf("outside path was created or stat error = %v", err)
+	}
+}
+
+func TestSFTPLargeFileUploadAndDownload(t *testing.T) {
+	client := newTestSFTPClient(t)
+	payload := bytes.Repeat([]byte("high-latency-transfer-"), 128*1024)
+	source := filepath.Join(t.TempDir(), "large.bin")
+	if err := os.WriteFile(source, payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := filepath.Join(t.TempDir(), "uploaded", "large.bin")
+	if err := uploadFileSFTP(context.Background(), client, source, remote, info); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteInfo, err := client.Stat(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "downloaded", "large.bin")
+	if err := downloadFileSFTP(context.Background(), client, remote, destination, remoteInfo); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded %d bytes, want %d bytes", len(got), len(payload))
+	}
+}
+
+func TestSFTPSingleFileUploadAndDownload(t *testing.T) {
 	client := newTestSFTPClient(t)
 	ctx := context.Background()
 
@@ -70,49 +307,26 @@ func TestSFTPSingleFileUploadAndDownloadWithWhenChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
+	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info); err != nil {
 		t.Fatal(err)
 	}
 
-	// Modify remote file content while keeping size+mtime identical to verify changedOnly skips upload.
+	// Always upload, even when remote size and mtime match.
 	if err := os.WriteFile(remotePath, []byte("sentinel!!\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(remotePath, mtime, mtime); err != nil {
 		t.Fatal(err)
 	}
-	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
+	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(remotePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "sentinel!!\n" {
-		t.Fatalf("expected changedOnly upload to skip matching file, got %q", got)
-	}
-
-	// Update local file and verify upload overwrites remote.
-	if err := os.WriteFile(localSrc, []byte("version: 2\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	newMtime := time.Unix(1_700_000_010, 0)
-	if err := os.Chtimes(localSrc, newMtime, newMtime); err != nil {
-		t.Fatal(err)
-	}
-	info, err = os.Stat(localSrc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := uploadFileSFTP(ctx, client, localSrc, remotePath, info, true); err != nil {
-		t.Fatal(err)
-	}
-	got, err = os.ReadFile(remotePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "version: 2\n" {
-		t.Fatalf("uploaded content = %q, want %q", got, "version: 2\n")
+	if string(got) != "version: 1\n" {
+		t.Fatalf("uploaded content = %q, want %q", got, "version: 1\n")
 	}
 
 	// Download single file to a nested non-existent path.
@@ -121,22 +335,22 @@ func TestSFTPSingleFileUploadAndDownloadWithWhenChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := downloadFileSFTP(ctx, client, remotePath, localDst, remoteInfo, true); err != nil {
+	if err := downloadFileSFTP(ctx, client, remotePath, localDst, remoteInfo); err != nil {
 		t.Fatal(err)
 	}
 	dl, err := os.ReadFile(localDst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(dl) != "version: 2\n" {
-		t.Fatalf("downloaded content = %q, want %q", dl, "version: 2\n")
+	if string(dl) != "version: 1\n" {
+		t.Fatalf("downloaded content = %q, want %q", dl, "version: 1\n")
 	}
 	dlInfo, err := os.Stat(localDst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dlInfo.ModTime().Unix() != newMtime.Unix() {
-		t.Fatalf("downloaded mtime = %d, want %d", dlInfo.ModTime().Unix(), newMtime.Unix())
+	if dlInfo.ModTime().Unix() != mtime.Unix() {
+		t.Fatalf("downloaded mtime = %d, want %d", dlInfo.ModTime().Unix(), mtime.Unix())
 	}
 }
 
@@ -156,12 +370,18 @@ func TestSFTPDirectoryUploadAndDownload(t *testing.T) {
 	}
 
 	remoteDir := filepath.Join(t.TempDir(), "remote_dir")
-	dirInfo, err := os.Stat(srcDir)
-	if err != nil {
+	if err := client.MkdirAll(remoteDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := uploadDirSFTP(ctx, client, srcDir, remoteDir, dirInfo, true); err != nil {
-		t.Fatal(err)
+	for _, relative := range []string{"one.txt", filepath.Join("sub", "two.txt")} {
+		localPath := filepath.Join(srcDir, relative)
+		info, err := os.Stat(localPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := uploadFileSFTP(ctx, client, localPath, filepath.Join(remoteDir, relative), info); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	dstDir := filepath.Join(t.TempDir(), "dl_dir")
@@ -169,7 +389,7 @@ func TestSFTPDirectoryUploadAndDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := downloadDirSFTP(ctx, client, remoteDir, dstDir, remoteInfo, true); err != nil {
+	if err := downloadDirSFTP(ctx, client, remoteDir, dstDir, remoteInfo); err != nil {
 		t.Fatal(err)
 	}
 
@@ -189,10 +409,7 @@ func TestSFTPDirectoryUploadAndDownload(t *testing.T) {
 	}
 }
 
-func TestSFTPDirectoryTransfersExcludeMatchingPathsAndPruneDirectories(t *testing.T) {
-	client := newTestSFTPClient(t)
-	ctx := context.Background()
-
+func TestArchiveExcludesMatchingPathsAndPrunesDirectories(t *testing.T) {
 	srcDir := filepath.Join(t.TempDir(), "src")
 	files := map[string]string{
 		"keep.txt":          "keep",
@@ -215,44 +432,30 @@ func TestSFTPDirectoryTransfersExcludeMatchingPathsAndPruneDirectories(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteDir := filepath.Join(t.TempDir(), "uploaded")
-	dirInfo, err := os.Stat(srcDir)
-	if err != nil {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writeDirectoryTar(context.Background(), writer, srcDir, "", matcher); err != nil {
 		t.Fatal(err)
 	}
-	if err := uploadDirWithExclusions(ctx, client, srcDir, remoteDir, dirInfo, false, matcher, ""); err != nil {
+	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, excluded := range []string{"drop.secret", "cache", "cache/nested/data"} {
-		if _, err := os.Stat(filepath.Join(remoteDir, filepath.FromSlash(excluded))); !os.IsNotExist(err) {
-			t.Errorf("excluded upload path %q exists or returned unexpected error: %v", excluded, err)
+	reader := tar.NewReader(&archive)
+	var names []string
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
 		}
-	}
-	for _, included := range []string{"keep.txt", "docs/drop.secret", "docs/readme.txt"} {
-		if _, err := os.Stat(filepath.Join(remoteDir, filepath.FromSlash(included))); err != nil {
-			t.Errorf("included upload path %q missing: %v", included, err)
+		if err != nil {
+			t.Fatal(err)
 		}
+		names = append(names, header.Name)
 	}
-
-	downloadDir := filepath.Join(t.TempDir(), "downloaded")
-	remoteInfo, err := client.Stat(remoteDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	downloadMatcher, err := newExclusionMatcher([]string{"docs"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := downloadDirWithExclusions(ctx, client, remoteDir, downloadDir, remoteInfo, false, downloadMatcher, ""); err != nil {
-		t.Fatal(err)
-	}
-	for _, excluded := range []string{"docs", "docs/readme.txt"} {
-		if _, err := os.Stat(filepath.Join(downloadDir, filepath.FromSlash(excluded))); !os.IsNotExist(err) {
-			t.Errorf("excluded download path %q exists or returned unexpected error: %v", excluded, err)
-		}
-	}
-	if got, err := os.ReadFile(filepath.Join(downloadDir, "keep.txt")); err != nil || string(got) != "keep" {
-		t.Errorf("downloaded non-excluded file = %q, %v; want %q", got, err, "keep")
+	got := strings.Join(names, ",")
+	want := "docs/,docs/drop.secret,docs/readme.txt,keep.txt"
+	if got != want {
+		t.Fatalf("archive entries = %q, want %q", got, want)
 	}
 }
 

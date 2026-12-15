@@ -50,7 +50,6 @@ func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
           direction: upload
           from: ./dist
           to: /opt/app
-          when_changed: true
           exclude: ["*.tmp", "cache"]
       - run: "echo deployed"
     else:
@@ -68,11 +67,15 @@ func TestExecuteBranchesOnPreviousExitCode(t *testing.T) {
 	if strings.Join(runner.commands, ",") != "false,echo deployed" {
 		t.Fatalf("commands = %v", runner.commands)
 	}
-	if output.String() != "[recipe] Check prerequisites: starting\n[recipe] Deploy: starting\n[recipe] Upload build: starting\n[recipe] steps[1].if[1]: starting\ndeployed\n" {
+	if output.String() != "[recipe] Check prerequisites: starting\n[recipe] Deploy: starting\n[recipe] Upload build: starting\n[transfer] complete\n[recipe] steps[1].if[1]: starting\ndeployed\n" {
 		t.Fatalf("output = %q", output.String())
 	}
-	if len(syncer.calls) != 1 || !reflect.DeepEqual(syncer.calls[0], syncCall{"upload", "./dist", "/opt/app", remote.TransferOptions{ChangedOnly: true, Exclude: []string{"*.tmp", "cache"}}}) {
+	if len(syncer.calls) != 1 || syncer.calls[0].direction != "upload" || syncer.calls[0].from != "./dist" || syncer.calls[0].to != "/opt/app" || !reflect.DeepEqual(syncer.calls[0].options.Exclude, []string{"*.tmp", "cache"}) || syncer.calls[0].options.Progress == nil || syncer.calls[0].options.ByteProgress == nil {
 		t.Fatalf("sync calls = %#v", syncer.calls)
+	}
+	syncer.calls[0].options.ByteProgress(4 << 20)
+	if !strings.HasSuffix(output.String(), "[transfer] archive streamed: 4.0 MiB\n") {
+		t.Fatalf("transfer progress output = %q", output.String())
 	}
 }
 
@@ -90,7 +93,7 @@ func TestExecuteDownloadSyncAndRejectBranchBeforeCommand(t *testing.T) {
 	if err := workflow.Execute(context.Background(), io.Discard, nil, syncer); err != nil {
 		t.Fatal(err)
 	}
-	if len(syncer.calls) != 1 || !reflect.DeepEqual(syncer.calls[0], syncCall{"download", "/var/log/app.log", "./logs/app.log", remote.TransferOptions{}}) {
+	if len(syncer.calls) != 1 || syncer.calls[0].direction != "download" || syncer.calls[0].from != "/var/log/app.log" || syncer.calls[0].to != "./logs/app.log" || syncer.calls[0].options.Progress == nil {
 		t.Fatalf("sync calls = %#v", syncer.calls)
 	}
 	needsResult, err := Parse([]byte("steps:\n  - if:\n      exit_code: 0\n    then:\n      - run: echo never\n"))

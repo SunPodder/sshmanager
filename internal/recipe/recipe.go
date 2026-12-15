@@ -54,11 +54,10 @@ type Condition struct {
 
 // Sync describes a directional local/remote file copy.
 type Sync struct {
-	Direction   string   `yaml:"direction"`
-	From        string   `yaml:"from"`
-	To          string   `yaml:"to"`
-	WhenChanged bool     `yaml:"when_changed,omitempty"`
-	Exclude     []string `yaml:"exclude,omitempty"`
+	Direction string   `yaml:"direction"`
+	From      string   `yaml:"from"`
+	To        string   `yaml:"to"`
+	Exclude   []string `yaml:"exclude,omitempty"`
 }
 
 // Parse decodes a YAML recipe and rejects empty or malformed recipes.
@@ -194,7 +193,19 @@ func executeSteps(ctx context.Context, output io.Writer, runner Runner, syncer S
 			if syncer == nil {
 				return fmt.Errorf("%s: no file syncer configured", stepPath)
 			}
-			options := remote.TransferOptions{ChangedOnly: step.Sync.WhenChanged, Exclude: step.Sync.Exclude}
+			options := remote.TransferOptions{
+				Exclude: step.Sync.Exclude,
+				Progress: func(file string) {
+					if output != nil {
+						_, _ = fmt.Fprintf(output, "[transfer] copied: %s\n", file)
+					}
+				},
+				ByteProgress: func(bytes int64) {
+					if output != nil {
+						_, _ = fmt.Fprintf(output, "[transfer] archive streamed: %.1f MiB\n", float64(bytes)/(1<<20))
+					}
+				},
+			}
 			var err error
 			if step.Sync.Direction == "upload" {
 				err = syncer.UploadWithOptions(ctx, step.Sync.From, step.Sync.To, options)
@@ -203,6 +214,11 @@ func executeSteps(ctx context.Context, output io.Writer, runner Runner, syncer S
 			}
 			if err != nil {
 				return fmt.Errorf("%s: sync: %w", stepPath, err)
+			}
+			if output != nil {
+				if _, err := fmt.Fprintln(output, "[transfer] complete"); err != nil {
+					return fmt.Errorf("%s: write transfer completion: %w", stepPath, err)
+				}
 			}
 		}
 	}

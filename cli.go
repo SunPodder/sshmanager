@@ -63,13 +63,13 @@ Commands:
   remove <alias-or-ip>                      Remove a server
   connect <alias-or-ip>                    Open an interactive SSH session
   exec <alias-or-ip> [-- <script>]          Run a remote Bash script
-  sync <alias-or-ip> <upload|download> <from> <to> [--all] [--exclude <pattern> ...]
-                                            Transfer files recursively over SFTP
+  sync <alias-or-ip> <upload|download> <from> <to> [--exclude <pattern> ...]
+                                            Stream directories as tar over SSH; single files use SFTP
   recipe <alias-or-ip> <recipe.yaml>        Run a YAML recipe
   help [command]                            Show help
 
-Sync skips matching regular files by size and modification time unless --all is set.
-Use --exclude <pattern> (repeatable) to skip paths relative to the sync root; patterns use filepath.Match syntax, and matching directories are pruned. In recipes, set exclude: [<pattern>, ...].
+Directory uploads stream a tar archive over SSH and extract it remotely; single-file uploads and downloads use SFTP.
+Use --exclude <pattern> (repeatable) to omit paths relative to the sync root; patterns use filepath.Match syntax, and matching directories are pruned. In recipes, set exclude: [<pattern>, ...].
 For upload, from is local and to is remote; for download, from is remote and to is local.
 `
 
@@ -193,18 +193,15 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return nil
 	case "sync":
 		if len(args) < 5 {
-			return errors.New("usage: sshmanager sync <alias-or-ip> <upload|download> <from> <to> [--all] [--exclude <pattern> ...]")
+			return errors.New("usage: sshmanager sync <alias-or-ip> <upload|download> <from> <to> [--exclude <pattern> ...]")
 		}
 		direction := args[2]
 		if direction != "upload" && direction != "download" {
 			return errors.New("sync direction must be upload or download")
 		}
-		changedOnly := true
 		var excludes []string
 		for i := 5; i < len(args); i++ {
 			switch args[i] {
-			case "--all":
-				changedOnly = false
 			case "--exclude":
 				i++
 				if i >= len(args) || args[i] == "" {
@@ -225,10 +222,24 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		defer client.Close()
 		fmt.Fprintf(stderr, "[transfer] %s: %s -> %s\n", direction, args[3], args[4])
-		if direction == "upload" {
-			return client.UploadWithOptions(context.Background(), args[3], args[4], remote.TransferOptions{ChangedOnly: changedOnly, Exclude: excludes})
+		options := remote.TransferOptions{
+			Exclude: excludes,
+			Progress: func(file string) {
+				fmt.Fprintf(stderr, "[transfer] copied: %s\n", file)
+			},
+			ByteProgress: func(bytes int64) {
+				fmt.Fprintf(stderr, "[transfer] archive streamed: %.1f MiB\n", float64(bytes)/(1<<20))
+			},
 		}
-		return client.DownloadWithOptions(context.Background(), args[3], args[4], remote.TransferOptions{ChangedOnly: changedOnly, Exclude: excludes})
+		if direction == "upload" {
+			err = client.UploadWithOptions(context.Background(), args[3], args[4], options)
+		} else {
+			err = client.DownloadWithOptions(context.Background(), args[3], args[4], options)
+		}
+		if err == nil {
+			fmt.Fprintln(stderr, "[transfer] complete")
+		}
+		return err
 	case "recipe":
 		if len(args) != 3 {
 			return errors.New("usage: sshmanager recipe <alias-or-ip> <recipe.yaml>")

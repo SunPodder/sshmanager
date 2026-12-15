@@ -10,10 +10,13 @@ func TestHelpCommand(t *testing.T) {
 	if err := run([]string{"help"}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Usage: sshmanager", "sync <alias-or-ip>", "help [command]"} {
+	for _, want := range []string{"Usage: sshmanager", "sync <alias-or-ip>", "help [command]", "tar over SSH"} {
 		if !strings.Contains(stdout.String(), want) {
 			t.Fatalf("help output missing %q: %s", want, stdout.String())
 		}
+	}
+	if strings.Contains(stdout.String(), "--all") || strings.Contains(stdout.String(), "matching regular files") {
+		t.Fatalf("help output still documents change-only sync: %s", stdout.String())
 	}
 }
 
